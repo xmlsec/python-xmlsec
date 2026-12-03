@@ -50,6 +50,14 @@ Linux (Fedora)
    dnf install libxml2-devel xmlsec1-devel xmlsec1-openssl-devel libtool-ltdl-devel
 
 
+Linux (SLES/openSUSE)
+---------------------
+
+.. code-block:: bash
+
+   zypper install libxml2-devel xmlsec1-devel xmlsec1-openssl-devel libtool-ltdl-devel
+
+
 Mac
 ---
 

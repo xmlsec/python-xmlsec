@@ -41,6 +41,7 @@ does and for the alternative.
   | macOS         | `xcode-select --install`                                |
   | Debian/Ubuntu | `sudo apt-get install build-essential perl`             |
   | Fedora/CentOS | `sudo dnf install gcc make perl-core`                   |
+  | SLES/openSUSE | `sudo zypper install gcc make perl`                     |
   | Alpine        | `apk add build-base perl`                               |
   | Windows       | Visual Studio with the "Desktop development with C++" workload |
 
@@ -89,6 +90,9 @@ sudo apt-get install pkg-config libxml2-dev libxslt1-dev libxmlsec1-dev libxmlse
 
 # Fedora/CentOS
 sudo dnf install pkgconf-pkg-config libxml2-devel libxslt-devel xmlsec1-devel xmlsec1-openssl-devel libtool-ltdl-devel
+
+# SLES/openSUSE
+sudo zypper install pkg-config libxml2-devel libxslt-devel xmlsec1-devel xmlsec1-openssl-devel libtool-ltdl-devel
 
 # Alpine
 apk add build-base pkgconf openssl-dev libffi-dev libxslt-dev libxml2-dev xmlsec-dev xmlsec
