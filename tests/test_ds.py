@@ -1,9 +1,16 @@
 import unittest
 
+from lxml import etree
+
 import xmlsec
 from tests import base
 
 consts = xmlsec.constants
+
+
+class UninitializedContext(xmlsec.SignatureContext):
+    def __init__(self):
+        pass
 
 
 class TestSignContext(base.TestMemoryLeaks):
@@ -18,6 +25,13 @@ class TestSignContext(base.TestMemoryLeaks):
     def test_init_bad_args(self):
         with self.assertRaisesRegex(TypeError, 'KeysManager required'):
             xmlsec.SignatureContext(manager='foo')
+
+    def test_uninitialized_context(self):
+        ctx = UninitializedContext()
+        sign = xmlsec.tree.find_node(self.load_xml('sign1-out.xml'), consts.NodeSignature)
+        for method in (ctx.sign, ctx.verify, ctx.verify_and_get_references):
+            with self.assertRaisesRegex(xmlsec.Error, 'not initialized'):
+                method(sign)
 
     def test_no_key(self):
         ctx = xmlsec.SignatureContext(manager=xmlsec.KeysManager())
@@ -280,7 +294,81 @@ class TestSignContext(base.TestMemoryLeaks):
         self.assertIsNotNone(ctx.key)
         ctx.key.name = 'rsapub.pem'
         self.assertEqual('rsapub.pem', ctx.key.name)
-        ctx.verify(sign)
+        self.assertIsNone(ctx.verify(sign))
+
+    def verification_context(self):
+        ctx = xmlsec.SignatureContext()
+        ctx.key = xmlsec.Key.from_file(self.path('rsapub.pem'), format=consts.KeyDataFormatPem)
+        return ctx
+
+    def test_verify_and_get_references(self):
+        root = self.load_xml('sign1-out.xml')
+        sign = xmlsec.tree.find_node(root, consts.NodeSignature)
+        ctx = self.verification_context()
+        references = ctx.verify_and_get_references(node=sign)
+        with self.assertRaisesRegex(xmlsec.Error, 'already used'):
+            ctx.verify_and_get_references(sign)
+        del ctx, sign, root
+        self.assertEqual(references, (b'<Envelope xmlns="urn:envelope">\n  <Data>\n\tHello, World!\n  </Data>\n  \n</Envelope>',))
+
+    def sign_template(self, sign):
+        signer = xmlsec.SignatureContext()
+        signer.key = xmlsec.Key.from_file(self.path('rsakey.pem'), format=consts.KeyDataFormatPem)
+        signer.sign(sign)
+
+    def add_base64_reference(self, sign, uri):
+        ref = xmlsec.template.add_reference(sign, consts.TransformSha256, uri=uri)
+        transforms = etree.Element(f'{{{consts.DSigNs}}}Transforms')
+        etree.SubElement(transforms, f'{{{consts.DSigNs}}}Transform', Algorithm=consts.DSigNs + 'base64')
+        ref.insert(0, transforms)
+
+    def test_empty_reference(self):
+        root = etree.XML('<Root><Data xml:id="a"/></Root>')
+        sign = xmlsec.template.create(root, consts.TransformExclC14N, consts.TransformRsaSha256)
+        root.append(sign)
+        self.add_base64_reference(sign, '#a')
+        self.sign_template(sign)
+        self.assertEqual(self.verification_context().verify_and_get_references(sign), (b'',))
+
+    def test_manifest_references_excluded(self):
+        root = etree.XML('<Root><Data xml:id="a">test</Data></Root>')
+        sign = xmlsec.template.create(root, consts.TransformExclC14N, consts.TransformRsaSha256)
+        root.append(sign)
+        ref = xmlsec.template.add_reference(sign, consts.TransformSha256, uri='#manifest')
+        xmlsec.template.add_transform(ref, consts.TransformExclC14N)
+        ds = f'{{{consts.DSigNs}}}'
+        obj = etree.SubElement(sign, ds + 'Object')
+        manifest = etree.SubElement(obj, ds + 'Manifest', Id='manifest')
+        nested = etree.SubElement(manifest, ds + 'Reference', URI='#a')
+        etree.SubElement(nested, ds + 'DigestMethod', Algorithm=consts.TransformSha256.href)
+        etree.SubElement(nested, ds + 'DigestValue')
+        self.sign_template(sign)
+        (data,) = self.verification_context().verify_and_get_references(sign)
+        self.assertEqual(etree.fromstring(data).tag, manifest.tag)
+
+    def test_verify_and_get_references_order(self):
+        root = etree.XML('<Root><Data xml:id="a">first</Data><Data xml:id="b">QQBC</Data></Root>')
+        sign = xmlsec.template.create(root, consts.TransformExclC14N, consts.TransformRsaSha256)
+        root.append(sign)
+        self.add_base64_reference(sign, '#b')
+        ref = xmlsec.template.add_reference(sign, consts.TransformSha256, uri='#a')
+        xmlsec.template.add_transform(ref, consts.TransformExclC14N)
+        self.sign_template(sign)
+        self.assertEqual(
+            self.verification_context().verify_and_get_references(sign),
+            (b'A\x00B', b'<Data xml:id="a">first</Data>'),
+        )
+        root[0].text = 'tampered'
+        with self.assertRaises(xmlsec.VerificationError):
+            self.verification_context().verify_and_get_references(sign)
+
+    def test_verify_and_get_references_invalid_signature(self):
+        root = self.load_xml('sign1-out.xml')
+        sign = xmlsec.tree.find_node(root, consts.NodeSignature)
+        value = xmlsec.tree.find_node(sign, consts.NodeSignatureValue)
+        value.text = 'AAAA' + value.text[4:]
+        with self.assertRaises(xmlsec.VerificationError):
+            self.verification_context().verify_and_get_references(sign)
 
     def test_validate_binary_sign(self):
         ctx = xmlsec.SignatureContext()

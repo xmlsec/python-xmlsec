@@ -7,8 +7,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "common.h"
 #include "platform.h"
+#include "common.h"
 #include "exception.h"
 #include "constants.h"
 #include "keys.h"
@@ -179,6 +179,13 @@ ON_FAIL:
     return NULL;
 }
 
+static void PyXmlSec_DumpSignatureContext(xmlSecDSigCtxPtr handle) {
+    // A debug dump includes buffered payloads even if verification or context reuse fails.
+    if (handle != NULL && !(handle->flags & XMLSEC_DSIG_FLAGS_STORE_SIGNEDINFO_REFERENCES)) {
+        PYXMLSEC_DUMP(xmlSecDSigCtxDebugDump, handle);
+    }
+}
+
 static const char PyXmlSec_SignatureContextSign__doc__[] = \
     "sign(node) -> None\n"
     "Signs according to the signature template.\n\n"
@@ -196,9 +203,13 @@ static PyObject* PyXmlSec_SignatureContextSign(PyObject* self, PyObject* args, P
         goto ON_FAIL;
     }
 
+    if (ctx->handle == NULL) {
+        PyErr_SetString(PyXmlSec_Error, "Signature context is not initialized.");
+        goto ON_FAIL;
+    }
     Py_BEGIN_ALLOW_THREADS;
     rv = xmlSecDSigCtxSign(ctx->handle, node->_c_node);
-    PYXMLSEC_DUMP(xmlSecDSigCtxDebugDump, ctx->handle);
+    PyXmlSec_DumpSignatureContext(ctx->handle);
     Py_END_ALLOW_THREADS;
     if (rv < 0) {
         PyXmlSec_SetLastError("failed to sign");
@@ -212,14 +223,53 @@ ON_FAIL:
     return NULL;
 }
 
-static const char PyXmlSec_SignatureContextVerify__doc__[] = \
-    "verify(node) -> None\n"
-    "Verifies according to the signature template.\n\n"
-    ":param node: the pointer with :xml:`<dsig:Signature/>` node\n"
-    ":type node: :class:`lxml.etree._Element`\n"
-    ":return: :data:`None` on success\n"
-    ":raise VerificationError: on failure\n";
-static PyObject* PyXmlSec_SignatureContextVerify(PyObject* self, PyObject* args, PyObject* kwargs) {
+static PyObject* PyXmlSec_CopyVerifiedReferences(xmlSecPtrListPtr refs) {
+    xmlSecSize count = xmlSecPtrListGetSize(refs);
+    xmlSecSize i;
+    PyObject* result;
+
+    if (count > PY_SSIZE_T_MAX) {
+        PyErr_SetString(PyExc_OverflowError, "Too many references.");
+        return NULL;
+    }
+    result = PyTuple_New((Py_ssize_t)count);
+    if (result == NULL) {
+        return NULL;
+    }
+    for (i = 0; i < count; ++i) {
+        xmlSecDSigReferenceCtxPtr ref = xmlSecPtrListGetItem(refs, i);
+        xmlSecBufferPtr buffer;
+        xmlSecSize size;
+        PyObject* data;
+
+        if (ref == NULL || ref->status != xmlSecDSigStatusSucceeded) {
+            PyErr_SetString(PyXmlSec_VerificationError, "Reference is invalid.");
+            goto ON_FAIL;
+        }
+        buffer = xmlSecDSigReferenceCtxGetPreDigestBuffer(ref);
+        if (buffer == NULL || (xmlSecBufferGetSize(buffer) != 0 && xmlSecBufferGetData(buffer) == NULL)) {
+            PyErr_SetString(PyXmlSec_Error, "Reference data is unavailable.");
+            goto ON_FAIL;
+        }
+        size = xmlSecBufferGetSize(buffer);
+        if (size > PY_SSIZE_T_MAX) {
+            PyErr_SetString(PyExc_OverflowError, "Reference data is too large.");
+            goto ON_FAIL;
+        }
+        data = PyBytes_FromStringAndSize((const char*)xmlSecBufferGetData(buffer), (Py_ssize_t)size);
+        if (data == NULL) {
+            goto ON_FAIL;
+        }
+        PyTuple_SET_ITEM(result, (Py_ssize_t)i, data);
+    }
+    return result;
+ON_FAIL:
+    Py_DECREF(result);
+    return NULL;
+}
+
+static PyObject* PyXmlSec_Verify(PyObject* self, PyObject* args, PyObject* kwargs, int get_refs) {
+    const char* format = get_refs ? "O&:verify_and_get_references" : "O&:verify";
     static char *kwlist[] = { "node", NULL};
 
     PyXmlSec_SignatureContext* ctx = (PyXmlSec_SignatureContext*)self;
@@ -227,13 +277,25 @@ static PyObject* PyXmlSec_SignatureContextVerify(PyObject* self, PyObject* args,
     int rv;
 
     PYXMLSEC_DEBUGF("%p: verify - start", self);
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O&:verify", kwlist, PyXmlSec_LxmlElementConverter, &node)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, format, kwlist, PyXmlSec_LxmlElementConverter, &node)) {
         goto ON_FAIL;
+    }
+
+    if (ctx->handle == NULL) {
+        PyErr_SetString(PyXmlSec_Error, "Signature context is not initialized.");
+        goto ON_FAIL;
+    }
+    if (get_refs) {
+        if (ctx->handle->operation != xmlSecTransformOperationNone) {
+            PyErr_SetString(PyXmlSec_Error, "Signature context already used.");
+            goto ON_FAIL;
+        }
+        ctx->handle->flags |= XMLSEC_DSIG_FLAGS_STORE_SIGNEDINFO_REFERENCES;
     }
 
     Py_BEGIN_ALLOW_THREADS;
     rv = xmlSecDSigCtxVerify(ctx->handle, node->_c_node);
-    PYXMLSEC_DUMP(xmlSecDSigCtxDebugDump, ctx->handle);
+    PyXmlSec_DumpSignatureContext(ctx->handle);
     Py_END_ALLOW_THREADS;
 
     if (rv < 0) {
@@ -245,10 +307,38 @@ static PyObject* PyXmlSec_SignatureContextVerify(PyObject* self, PyObject* args,
         goto ON_FAIL;
     }
     PYXMLSEC_DEBUGF("%p: verify - ok", self);
+    if (get_refs) {
+        return PyXmlSec_CopyVerifiedReferences(&ctx->handle->signedInfoReferences);
+    }
     Py_RETURN_NONE;
 ON_FAIL:
     PYXMLSEC_DEBUGF("%p: verify - fail", self);
     return NULL;
+}
+
+static const char PyXmlSec_SignatureContextVerify__doc__[] = \
+    "verify(node) -> None\n"
+    "Verifies according to the signature template.\n\n"
+    ":param node: the pointer with :xml:`<dsig:Signature/>` node\n"
+    ":type node: :class:`lxml.etree._Element`\n"
+    ":return: :data:`None` on success\n"
+    ":raise VerificationError: on failure\n";
+static PyObject* PyXmlSec_SignatureContextVerify(PyObject* self, PyObject* args, PyObject* kwargs) {
+    return PyXmlSec_Verify(self, args, kwargs, 0);
+}
+
+static const char PyXmlSec_SignatureContextVerifyAndGetReferences__doc__[] = \
+    "verify_and_get_references(node) -> tuple[bytes, ...]\n"
+    "Verify the signature and return the bytes passed to each digest after transforms.\n\n"
+    "Memory use grows with the total size of transformed references, even before the signature is validated.\n"
+    "Limit input sizes and reference counts and restrict URIs and transforms before verification.\n\n"
+    ":param node: the :xml:`<dsig:Signature/>` node\n"
+    ":type node: :class:`lxml.etree._Element`\n"
+    ":return: pre-digest bytes for direct SignedInfo references in document order\n"
+    ":raise VerificationError: if the signature is invalid\n"
+    ":raise Error: if the context was already used or verification cannot be completed\n";
+static PyObject* PyXmlSec_SignatureContextVerifyAndGetReferences(PyObject* self, PyObject* args, PyObject* kwargs) {
+    return PyXmlSec_Verify(self, args, kwargs, 1);
 }
 
 // common helper for operations binary_verify and binary_sign
@@ -587,6 +677,12 @@ static PyMethodDef PyXmlSec_SignatureContextMethods[] = {
         (PyCFunction)PyXmlSec_SignatureContextVerify,
         METH_VARARGS|METH_KEYWORDS,
         PyXmlSec_SignatureContextVerify__doc__
+    },
+    {
+        "verify_and_get_references",
+        (PyCFunction)PyXmlSec_SignatureContextVerifyAndGetReferences,
+        METH_VARARGS|METH_KEYWORDS,
+        PyXmlSec_SignatureContextVerifyAndGetReferences__doc__
     },
     {
         "sign_binary",
