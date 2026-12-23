@@ -1,5 +1,8 @@
 name: manylinux
-on: [push, pull_request]
+on:
+  push:
+    branches: [master]
+  pull_request:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_name != 'master' }}
@@ -23,7 +26,7 @@ jobs:
 
     strategy:
       matrix:
-        python-abi: [cp39-cp39, cp310-cp310, cp311-cp311, cp312-cp312, cp313-cp313, cp314-cp314]
+        python-abi: [cp310-cp310, cp311-cp311, cp312-cp312, cp313-cp313, cp314-cp314, cp315-cp315]
         image:
           - manylinux2014_x86_64
           - manylinux_2_28_x86_64
@@ -61,6 +64,8 @@ jobs:
             -e PYXMLSEC_STATIC_DEPS \
             -e PY_ABI \
             -e MANYLINUX_IMAGE \
+            -e LIBXML2_VERSION \
+            -e LIBXSLT_VERSION \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             "quay.io/pypa/${MANYLINUX_IMAGE}" \
